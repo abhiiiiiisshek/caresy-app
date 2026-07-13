@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useRouter } from 'expo-router';
 import {
   ActivityIndicator,
@@ -14,6 +14,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { Button } from '@/components/Button';
 import { supabase } from '@/lib/supabase';
+import { fetchActiveTrip } from '@/lib/trips';
 import { useSession } from '@/lib/useSession';
 
 // Dev harness home screen: sign in with an email OTP (no deep links needed),
@@ -123,15 +124,40 @@ function SignIn() {
 function TripPicker() {
   const router = useRouter();
   const [tripId, setTripId] = useState('');
+  const [finding, setFinding] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const valid = tripId.trim().length > 0;
+
+  const openActive = useCallback(async () => {
+    setFinding(true);
+    setNotice(null);
+    try {
+      const active = await fetchActiveTrip();
+      if (!active) {
+        setNotice('No active trip right now.');
+        return;
+      }
+      const group = active.role === 'companion' ? '(companion)' : '(customer)';
+      router.push(`/${group}/trip/${active.id}`);
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFinding(false);
+    }
+  }, [router]);
 
   return (
     <SafeAreaView style={styles.container}>
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
         <Text style={styles.title}>Open a trip</Text>
         <Text style={styles.subtitle}>
-          Paste a trip id, then choose the role you want to test.
+          Jump to your current trip, or paste a trip id to test a role.
         </Text>
+
+        <Button label="Open my active trip" onPress={openActive} loading={finding} />
+        {notice && <Text style={styles.subtitle}>{notice}</Text>}
+
+        <View style={styles.spacer} />
 
         <TextInput
           style={styles.input}

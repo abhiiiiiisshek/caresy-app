@@ -105,6 +105,36 @@ export async function startTripForBooking(bookingId: string): Promise<string> {
   return data as string;
 }
 
+export interface ActiveTrip {
+  id: string;
+  role: 'companion' | 'customer';
+}
+
+// The caller's current (non-terminal) trip, if any, with the role they play in
+// it — so the app can route straight to the right screen without a typed id.
+// RLS ensures only a participant's own trip comes back.
+export async function fetchActiveTrip(): Promise<ActiveTrip | null> {
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return null;
+
+  const { data, error } = await supabase
+    .from('trips')
+    .select('id, companion_user_id')
+    .not('status', 'in', '(completed,cancelled)')
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  if (!data) return null;
+
+  return {
+    id: data.id,
+    role: data.companion_user_id === user.id ? 'companion' : 'customer',
+  };
+}
+
 // Advance the server-authoritative state machine. Only the assigned companion
 // is allowed; the RPC rejects illegal/terminal transitions.
 export async function advanceTripStatus(
