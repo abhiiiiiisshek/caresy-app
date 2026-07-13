@@ -26,8 +26,8 @@ src/
   send (RLS on `realtime.messages`).
 - **Trip status → Postgres Changes.** Server-authoritative via the
   `advance_trip_status` RPC; drives the tamper-proof stepper on both screens.
-- The customer animates a `MarkerAnimated` (react-native-maps `AnimatedRegion`)
-  and draws the traveled path with a `Polyline`.
+- The customer renders a **MapLibre** map (OSM tiles, no Google), gliding a
+  `Marker` to each ping and drawing the traveled path as a `GeoJSONSource` line.
 
 Only **foreground / "When In Use"** location is used — the companion has the app
 open during the trip. This sidesteps the strictest store-review paths. If the
@@ -42,18 +42,19 @@ cp .env.example .env      # fill in EXPO_PUBLIC_SUPABASE_URL / _ANON_KEY
 npx expo start
 ```
 
-**Requires a development build, not Expo Go** — `react-native-maps` and
-`expo-location` need native modules:
+**Requires a development build, not Expo Go** — MapLibre and `expo-location`
+need native modules:
 
 ```bash
 npx expo run:ios      # or run:android (needs Xcode / Android SDK)
 ```
 
-### Google Maps on Android
+### Maps (MapLibre — no Google)
 
-The default Android map provider is Google Maps and needs an API key. Put yours
-in `app.json` at `expo.android.config.googleMaps.apiKey` (left blank here). iOS
-uses Apple Maps and needs no key.
+The map uses **MapLibre** with OpenStreetMap tiles, so there's no Google Maps
+dependency or API key on either platform. By default it loads MapLibre's
+no-key demo style; for production set `EXPO_PUBLIC_MAP_STYLE_URL` to a
+MapTiler/Protomaps style (or self-hosted tiles) in `.env`.
 
 ### Supabase dashboard
 

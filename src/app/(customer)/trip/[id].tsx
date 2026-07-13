@@ -1,8 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocalSearchParams } from 'expo-router';
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import MapView, { AnimatedRegion, MarkerAnimated, Polyline, type LatLng } from 'react-native-maps';
+import {
+  Camera,
+  type CameraRef,
+  GeoJSONSource,
+  Layer,
+  Map,
+  Marker,
+  type LngLat,
+} from '@maplibre/maplibre-react-native';
 
 import { TripStepper } from '@/components/TripStepper';
 import { refreshRealtimeAuth, supabase } from '@/lib/supabase';
@@ -10,11 +18,13 @@ import { fetchEta, formatEta } from '@/lib/eta';
 import { fetchTrip, isTerminal, type LocationPing } from '@/lib/trips';
 import { useTripStatus } from '@/lib/useTripStatus';
 
+// MapLibre uses [longitude, latitude]. Fallback center: Noida / Greater Noida.
+const FALLBACK: LngLat = [77.391, 28.5355];
+// Free OSM vector tiles with no API key (MapLibre's demo style). For production
+// set EXPO_PUBLIC_MAP_STYLE_URL to a MapTiler/Protomaps style or self-hosted tiles.
+const STYLE_URL =
+  process.env.EXPO_PUBLIC_MAP_STYLE_URL ?? 'https://demotiles.maplibre.org/style.json';
 const ETA_REFRESH_MS = 45_000;
-
-// Fallback map center (Noida / Greater Noida service area) until the first ping.
-const FALLBACK: LatLng = { latitude: 28.5355, longitude: 77.391 };
-const DELTA = { latitudeDelta: 0.02, longitudeDelta: 0.02 };
 
 export default function CustomerTripScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -23,31 +33,55 @@ export default function CustomerTripScreen() {
 
   const [ready, setReady] = useState(false);
   const [hasFix, setHasFix] = useState(false);
-  const [path, setPath] = useState<LatLng[]>([]);
+  const [path, setPath] = useState<LngLat[]>([]);
+  const [marker, setMarker] = useState<LngLat>(FALLBACK);
   const [lastAt, setLastAt] = useState<number | null>(null);
   const [etaSeconds, setEtaSeconds] = useState<number | null>(null);
 
-  const mapRef = useRef<MapView | null>(null);
-  const coordinate = useRef(
-    new AnimatedRegion({ ...FALLBACK, ...DELTA }),
-  ).current;
-  // Latest companion position, read by the ETA refresh loop without re-subscribing.
+  const cameraRef = useRef<CameraRef | null>(null);
   const lastCoordRef = useRef<{ lat: number; lng: number } | null>(null);
+  const markerRef = useRef<LngLat>(FALLBACK);
+  const rafRef = useRef<number | null>(null);
 
-  // Seed the marker from the trip's last known location, then follow live pings.
+  // Glide the marker from its current spot to the new ping over ~500ms so it
+  // moves smoothly rather than jumping (MapLibre has no AnimatedRegion).
+  const glideTo = useCallback((to: LngLat) => {
+    const from = markerRef.current;
+    const start = Date.now();
+    const duration = 500;
+    if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+    const step = () => {
+      const t = Math.min(1, (Date.now() - start) / duration);
+      const next: LngLat = [
+        from[0] + (to[0] - from[0]) * t,
+        from[1] + (to[1] - from[1]) * t,
+      ];
+      markerRef.current = next;
+      setMarker(next);
+      if (t < 1) rafRef.current = requestAnimationFrame(step);
+    };
+    rafRef.current = requestAnimationFrame(step);
+  }, []);
+
+  const placeMarker = useCallback((point: LngLat) => {
+    markerRef.current = point;
+    setMarker(point);
+  }, []);
+
   useEffect(() => {
     let active = true;
 
+    // Seed the marker from the trip's last known location.
     fetchTrip(tripId)
       .then((trip) => {
         if (!active) return;
         if (trip?.last_lat != null && trip?.last_lng != null) {
-          const seed = { latitude: trip.last_lat, longitude: trip.last_lng };
-          coordinate.setValue({ ...seed, ...DELTA });
+          const seed: LngLat = [trip.last_lng, trip.last_lat];
+          placeMarker(seed);
           setPath([seed]);
           setHasFix(true);
           lastCoordRef.current = { lat: trip.last_lat, lng: trip.last_lng };
-          mapRef.current?.animateToRegion({ ...seed, ...DELTA }, 0);
+          cameraRef.current?.easeTo({ center: seed, zoom: 14, duration: 0 });
         }
       })
       .finally(() => active && setReady(true));
@@ -59,34 +93,25 @@ export default function CustomerTripScreen() {
       channel
         .on('broadcast', { event: 'location' }, ({ payload }) => {
           const ping = payload as LocationPing;
-          const point: LatLng = { latitude: ping.lat, longitude: ping.lng };
-          // Glide the marker to the new point instead of snapping. The
-          // react-native-maps AnimatedRegion.timing typing spuriously demands a
-          // `toValue`; the coordinates ARE the target, so cast the config.
-          coordinate
-            .timing({
-              ...point,
-              ...DELTA,
-              duration: 500,
-              useNativeDriver: false,
-            } as Parameters<typeof coordinate.timing>[0])
-            .start();
+          const point: LngLat = [ping.lng, ping.lat];
+          glideTo(point);
           setPath((prev) => [...prev.slice(-500), point]);
           setLastAt(ping.at);
           setHasFix(true);
           lastCoordRef.current = { lat: ping.lat, lng: ping.lng };
-          mapRef.current?.animateCamera({ center: point }, { duration: 500 });
+          cameraRef.current?.easeTo({ center: point, duration: 500 });
         })
         .subscribe();
     })();
 
     return () => {
       active = false;
+      if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
       if (channel) void supabase.removeChannel(channel);
     };
-  }, [tripId, coordinate]);
+  }, [tripId, glideTo, placeMarker]);
 
-  // Refresh the ETA on a timer (~45s) off the latest known position. Stops once
+  // Refresh the ETA on a timer (~45s) off the latest known position; stops once
   // the trip is terminal. Kept separate from the per-ping stream to cap cost.
   useEffect(() => {
     if (!hasFix || isTerminal(status) || status === 'arrived') {
@@ -101,7 +126,7 @@ export default function CustomerTripScreen() {
         const { eta_seconds } = await fetchEta(tripId, origin);
         if (active) setEtaSeconds(eta_seconds);
       } catch {
-        // Transient (network / Routes quota); keep the previous value.
+        // Transient (network / routing quota); keep the previous value.
       }
     };
     void tick();
@@ -113,21 +138,39 @@ export default function CustomerTripScreen() {
   }, [tripId, hasFix, status]);
 
   const etaLabel = formatEta(etaSeconds);
+  const lineData: GeoJSON.Feature<GeoJSON.LineString> = {
+    type: 'Feature',
+    properties: {},
+    geometry: { type: 'LineString', coordinates: path },
+  };
 
   return (
     <SafeAreaView style={styles.container} edges={['bottom']}>
       <View style={styles.mapWrap}>
-        <MapView
-          ref={mapRef}
-          style={StyleSheet.absoluteFill}
-          initialRegion={{ ...FALLBACK, ...DELTA }}
-          showsUserLocation={false}
-        >
-          {hasFix && <MarkerAnimated coordinate={coordinate as unknown as LatLng} title="Companion" />}
+        <Map style={StyleSheet.absoluteFill} mapStyle={STYLE_URL}>
+          <Camera
+            ref={cameraRef}
+            initialViewState={{ center: FALLBACK, zoom: 12 }}
+          />
           {path.length > 1 && (
-            <Polyline coordinates={path} strokeColor="#208AEF" strokeWidth={4} />
+            <GeoJSONSource id="trip-path" data={lineData}>
+              <Layer
+                id="trip-path-line"
+                type="line"
+                source="trip-path"
+                paint={{ 'line-color': '#208AEF', 'line-width': 4 }}
+                layout={{ 'line-cap': 'round', 'line-join': 'round' }}
+              />
+            </GeoJSONSource>
           )}
-        </MapView>
+          {hasFix && (
+            <Marker lngLat={marker}>
+              <View style={styles.markerOuter}>
+                <View style={styles.markerInner} />
+              </View>
+            </Marker>
+          )}
+        </Map>
 
         {!ready && (
           <View style={styles.mapOverlay}>
@@ -183,6 +226,22 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderRadius: 12,
     overflow: 'hidden',
+  },
+  markerOuter: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: 'rgba(32,138,239,0.25)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  markerInner: {
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: '#208AEF',
+    borderWidth: 2,
+    borderColor: '#fff',
   },
   sheet: {
     backgroundColor: '#fff',
