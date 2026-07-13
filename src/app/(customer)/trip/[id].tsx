@@ -6,8 +6,11 @@ import MapView, { AnimatedRegion, MarkerAnimated, Polyline, type LatLng } from '
 
 import { TripStepper } from '@/components/TripStepper';
 import { refreshRealtimeAuth, supabase } from '@/lib/supabase';
-import { fetchTrip, type LocationPing } from '@/lib/trips';
+import { fetchEta, formatEta } from '@/lib/eta';
+import { fetchTrip, isTerminal, type LocationPing } from '@/lib/trips';
 import { useTripStatus } from '@/lib/useTripStatus';
+
+const ETA_REFRESH_MS = 45_000;
 
 // Fallback map center (Noida / Greater Noida service area) until the first ping.
 const FALLBACK: LatLng = { latitude: 28.5355, longitude: 77.391 };
@@ -22,11 +25,14 @@ export default function CustomerTripScreen() {
   const [hasFix, setHasFix] = useState(false);
   const [path, setPath] = useState<LatLng[]>([]);
   const [lastAt, setLastAt] = useState<number | null>(null);
+  const [etaSeconds, setEtaSeconds] = useState<number | null>(null);
 
   const mapRef = useRef<MapView | null>(null);
   const coordinate = useRef(
     new AnimatedRegion({ ...FALLBACK, ...DELTA }),
   ).current;
+  // Latest companion position, read by the ETA refresh loop without re-subscribing.
+  const lastCoordRef = useRef<{ lat: number; lng: number } | null>(null);
 
   // Seed the marker from the trip's last known location, then follow live pings.
   useEffect(() => {
@@ -40,6 +46,7 @@ export default function CustomerTripScreen() {
           coordinate.setValue({ ...seed, ...DELTA });
           setPath([seed]);
           setHasFix(true);
+          lastCoordRef.current = { lat: trip.last_lat, lng: trip.last_lng };
           mapRef.current?.animateToRegion({ ...seed, ...DELTA }, 0);
         }
       })
@@ -67,6 +74,7 @@ export default function CustomerTripScreen() {
           setPath((prev) => [...prev.slice(-500), point]);
           setLastAt(ping.at);
           setHasFix(true);
+          lastCoordRef.current = { lat: ping.lat, lng: ping.lng };
           mapRef.current?.animateCamera({ center: point }, { duration: 500 });
         })
         .subscribe();
@@ -77,6 +85,34 @@ export default function CustomerTripScreen() {
       if (channel) void supabase.removeChannel(channel);
     };
   }, [tripId, coordinate]);
+
+  // Refresh the ETA on a timer (~45s) off the latest known position. Stops once
+  // the trip is terminal. Kept separate from the per-ping stream to cap cost.
+  useEffect(() => {
+    if (!hasFix || isTerminal(status) || status === 'arrived') {
+      setEtaSeconds(null);
+      return;
+    }
+    let active = true;
+    const tick = async () => {
+      const origin = lastCoordRef.current;
+      if (!origin) return;
+      try {
+        const { eta_seconds } = await fetchEta(tripId, origin);
+        if (active) setEtaSeconds(eta_seconds);
+      } catch {
+        // Transient (network / Routes quota); keep the previous value.
+      }
+    };
+    void tick();
+    const timer = setInterval(tick, ETA_REFRESH_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [tripId, hasFix, status]);
+
+  const etaLabel = formatEta(etaSeconds);
 
   return (
     <SafeAreaView style={styles.container} edges={['bottom']}>
@@ -106,11 +142,15 @@ export default function CustomerTripScreen() {
       </View>
 
       <View style={styles.sheet}>
+        {etaLabel && (
+          <View style={styles.etaRow}>
+            <Text style={styles.etaValue}>{etaLabel}</Text>
+            <Text style={styles.etaCaption}>estimated arrival</Text>
+          </View>
+        )}
         <TripStepper status={status} />
         <Text style={styles.updated}>
-          {lastAt
-            ? `Location updated ${timeAgo(lastAt)}`
-            : 'No live location yet'}
+          {lastAt ? `Location updated ${timeAgo(lastAt)}` : 'No live location yet'}
         </Text>
       </View>
     </SafeAreaView>
@@ -155,4 +195,13 @@ const styles = StyleSheet.create({
     marginTop: -20,
   },
   updated: { fontSize: 13, color: '#8A97A6', textAlign: 'center' },
+  etaRow: { alignItems: 'center', gap: 2 },
+  etaValue: { fontSize: 26, fontWeight: '800', color: '#0B1B2B' },
+  etaCaption: {
+    fontSize: 11,
+    fontWeight: '600',
+    textTransform: 'uppercase',
+    letterSpacing: 0.6,
+    color: '#8A97A6',
+  },
 });
