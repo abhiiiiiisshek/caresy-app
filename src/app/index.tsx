@@ -1,9 +1,10 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'expo-router';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -14,12 +15,10 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { Button } from '@/components/Button';
 import { supabase } from '@/lib/supabase';
-import { fetchActiveTrip } from '@/lib/trips';
+import { fetchMyActiveJobs, type ActiveJob } from '@/lib/bookings';
+import { startTripForBooking } from '@/lib/trips';
 import { useSession } from '@/lib/useSession';
 
-// Dev harness home screen: sign in with an email OTP (no deep links needed),
-// then open a trip as either the companion or the customer. In production these
-// entry points are reached from the booking flow, not typed by hand.
 export default function HomeScreen() {
   const { session, loading } = useSession();
 
@@ -31,7 +30,7 @@ export default function HomeScreen() {
     );
   }
 
-  return session ? <TripPicker /> : <SignIn />;
+  return session ? <Home /> : <SignIn />;
 }
 
 function SignIn() {
@@ -121,79 +120,159 @@ function SignIn() {
   );
 }
 
-function TripPicker() {
+function Home() {
   const router = useRouter();
-  const [tripId, setTripId] = useState('');
-  const [finding, setFinding] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const valid = tripId.trim().length > 0;
+  const [jobs, setJobs] = useState<ActiveJob[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
 
-  const openActive = useCallback(async () => {
-    setFinding(true);
-    setNotice(null);
+  const load = useCallback(async () => {
+    setError(null);
     try {
-      const active = await fetchActiveTrip();
-      if (!active) {
-        setNotice('No active trip right now.');
-        return;
-      }
-      const group = active.role === 'companion' ? '(companion)' : '(customer)';
-      router.push(`/${group}/trip/${active.id}`);
+      setJobs(await fetchMyActiveJobs());
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : String(e));
-    } finally {
-      setFinding(false);
+      setError(e instanceof Error ? e.message : String(e));
     }
-  }, [router]);
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const onRefresh = useCallback(async () => {
+    setRefreshing(true);
+    await load();
+    setRefreshing(false);
+  }, [load]);
+
+  const openJob = useCallback(
+    async (job: ActiveJob) => {
+      setError(null);
+      if (job.role === 'companion') {
+        // Ensure the trip exists (idempotent) before opening the sharing screen.
+        setBusyId(job.bookingId);
+        try {
+          const tripId = job.tripId ?? (await startTripForBooking(job.bookingId));
+          router.push(`/(companion)/trip/${tripId}`);
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e));
+        } finally {
+          setBusyId(null);
+        }
+      } else if (job.tripId) {
+        router.push(`/(customer)/trip/${job.tripId}`);
+      }
+    },
+    [router],
+  );
 
   return (
     <SafeAreaView style={styles.container}>
-      <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-        <Text style={styles.title}>Open a trip</Text>
-        <Text style={styles.subtitle}>
-          Jump to your current trip, or paste a trip id to test a role.
-        </Text>
+      <ScrollView
+        contentContainerStyle={styles.listContent}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
+      >
+        <Text style={styles.title}>Your trips</Text>
+        <Text style={styles.subtitle}>Active bookings you can track or share.</Text>
 
-        <Button label="Open my active trip" onPress={openActive} loading={finding} />
-        {notice && <Text style={styles.subtitle}>{notice}</Text>}
+        {jobs === null && !error && <ActivityIndicator style={styles.loader} />}
+        {error && <Text style={styles.error}>{error}</Text>}
+        {jobs !== null && jobs.length === 0 && (
+          <Text style={styles.empty}>No active trips right now. Pull down to refresh.</Text>
+        )}
 
-        <View style={styles.spacer} />
-
-        <TextInput
-          style={styles.input}
-          placeholder="trip uuid"
-          autoCapitalize="none"
-          autoCorrect={false}
-          value={tripId}
-          onChangeText={setTripId}
-        />
-
-        <Button
-          label="Open as companion (share location)"
-          disabled={!valid}
-          onPress={() => router.push(`/(companion)/trip/${tripId.trim()}`)}
-        />
-        <Button
-          label="Open as customer (watch on map)"
-          variant="secondary"
-          disabled={!valid}
-          onPress={() => router.push(`/(customer)/trip/${tripId.trim()}`)}
-        />
+        {jobs?.map((job) => (
+          <JobCard
+            key={job.bookingId}
+            job={job}
+            busy={busyId === job.bookingId}
+            onOpen={() => openJob(job)}
+          />
+        ))}
 
         <View style={styles.spacer} />
         <Button label="Sign out" variant="danger" onPress={() => supabase.auth.signOut()} />
+        <DevOpenById />
       </ScrollView>
     </SafeAreaView>
   );
 }
 
+function JobCard({
+  job,
+  busy,
+  onOpen,
+}: {
+  job: ActiveJob;
+  busy: boolean;
+  onOpen: () => void;
+}) {
+  const isCompanion = job.role === 'companion';
+  const canTrack = !isCompanion && !!job.tripId;
+  return (
+    <View style={styles.card}>
+      <View style={styles.cardHeadRow}>
+        <Text style={styles.cardTitle}>{job.serviceLabel}</Text>
+        <View style={styles.badge}>
+          <Text style={styles.badgeText}>{isCompanion ? 'Companion' : 'Customer'}</Text>
+        </View>
+      </View>
+      {job.referenceCode && <Text style={styles.cardMeta}>#{job.referenceCode}</Text>}
+      <Text style={styles.cardMeta}>Status: {job.status.replace(/_/g, ' ').toLowerCase()}</Text>
+
+      {isCompanion ? (
+        <Button label="Share your location" onPress={onOpen} loading={busy} />
+      ) : canTrack ? (
+        <Button label="Track live" variant="secondary" onPress={onOpen} />
+      ) : (
+        <Button label="Not started yet" variant="secondary" disabled onPress={() => {}} />
+      )}
+    </View>
+  );
+}
+
+// Testing convenience while there's no in-app booking creation: open any trip by id.
+function DevOpenById() {
+  const router = useRouter();
+  const [tripId, setTripId] = useState('');
+  const valid = tripId.trim().length > 0;
+  return (
+    <View style={styles.devBox}>
+      <Text style={styles.devLabel}>Developer — open a trip by id</Text>
+      <TextInput
+        style={styles.input}
+        placeholder="trip uuid"
+        autoCapitalize="none"
+        autoCorrect={false}
+        value={tripId}
+        onChangeText={setTripId}
+      />
+      <Button
+        label="Open as companion"
+        disabled={!valid}
+        onPress={() => router.push(`/(companion)/trip/${tripId.trim()}`)}
+      />
+      <Button
+        label="Open as customer"
+        variant="secondary"
+        disabled={!valid}
+        onPress={() => router.push(`/(customer)/trip/${tripId.trim()}`)}
+      />
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  container: { flex: 1, backgroundColor: '#fff' },
-  center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  content: { padding: 24, gap: 14, flexGrow: 1, justifyContent: 'center' },
+  container: { flex: 1, backgroundColor: '#F4F6F8' },
+  center: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#fff' },
+  content: { padding: 24, gap: 14, flexGrow: 1, justifyContent: 'center', backgroundColor: '#fff' },
+  listContent: { padding: 20, gap: 14 },
+  loader: { marginTop: 24 },
   title: { fontSize: 28, fontWeight: '700', color: '#0B1B2B' },
   subtitle: { fontSize: 15, color: '#5A6773', marginBottom: 8 },
+  empty: { fontSize: 15, color: '#8A97A6', marginTop: 24, textAlign: 'center' },
   input: {
     minHeight: 50,
     borderWidth: 1,
@@ -202,7 +281,35 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     fontSize: 16,
     color: '#0B1B2B',
+    backgroundColor: '#fff',
   },
   error: { color: '#E5484D' },
   spacer: { height: 24 },
+  card: {
+    backgroundColor: '#fff',
+    borderRadius: 16,
+    padding: 16,
+    gap: 10,
+  },
+  cardHeadRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  cardTitle: { fontSize: 17, fontWeight: '700', color: '#0B1B2B', flexShrink: 1 },
+  badge: { backgroundColor: '#E7F0FB', borderRadius: 8, paddingHorizontal: 8, paddingVertical: 3 },
+  badgeText: { fontSize: 11, fontWeight: '700', color: '#208AEF', textTransform: 'uppercase' },
+  cardMeta: { fontSize: 13, color: '#5A6773' },
+  devBox: {
+    marginTop: 32,
+    padding: 16,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E2E7EC',
+    borderStyle: 'dashed',
+    gap: 10,
+  },
+  devLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+    color: '#8A97A6',
+  },
 });
