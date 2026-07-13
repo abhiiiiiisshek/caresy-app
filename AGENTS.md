@@ -7,7 +7,10 @@ writing any code. This app is Expo SDK 57 / React Native 0.86 / expo-router
 ## Caresy app
 
 The companion + customer live-tracking client. Shares ONE Supabase project with
-the web portals (repo: caresy_phone). Backend lives in
+the web portals (repo: caresy_phone). The backend surface this app depends on
+(tables, RPCs, Realtime channel, ETA function) is captured self-contained in
+`docs/BACKEND_CONTRACT.md` — you do NOT need the caresy_phone repo open to work
+here. The backend itself lives in
 `caresy_phone/supabase/migrations/16_TRIPS_AND_LIVE_TRACKING.sql`.
 
 - Location pings go over Supabase Realtime **Broadcast** on a private channel
