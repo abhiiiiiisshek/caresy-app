@@ -6,6 +6,10 @@ with the web portals in [`caresy_phone`](https://github.com/abhiiiiiisshek/cares
 the trip backend (tables, RLS, Realtime authorization, RPCs) is defined in
 `caresy_phone/supabase/migrations/16_TRIPS_AND_LIVE_TRACKING.sql`.
 
+**New developer? Start here:**
+[caresy_phone/docs/DEV_ONBOARDING.md](https://github.com/abhiiiiiisshek/caresy_phone/blob/claude/new-session-t5fgt2/docs/DEV_ONBOARDING.md)
+— what this is, how to import & run both repos, do's/don'ts, and next steps.
+
 **Backend contract (self-contained, no other repo needed):**
 [`docs/BACKEND_CONTRACT.md`](docs/BACKEND_CONTRACT.md) — tables, RPCs, Realtime
 channel, and the ETA function this app depends on.
